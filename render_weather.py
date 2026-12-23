@@ -114,7 +114,7 @@ def fetch_weather() -> dict:
         "precipitation,weather_code,wind_speed_10m,wind_direction_10m"
         "&hourly=temperature_2m,precipitation_probability,precipitation,weather_code"
         "&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,"
-        "precipitation_sum,precipitation_probability_max"
+        "precipitation_sum,precipitation_probability_max,uv_index_max"
         "&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch"
         f"&timezone={TIMEZONE.replace('/', '%2F')}"
         "&forecast_days=7"
@@ -122,6 +122,35 @@ def fetch_weather() -> dict:
     req = urllib.request.Request(url, headers={"User-Agent": "kindle-weather/1.0"})
     with urllib.request.urlopen(req, timeout=20) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def fetch_aqi() -> dict | None:
+    url = (
+        "https://air-quality-api.open-meteo.com/v1/air-quality"
+        f"?latitude={LATITUDE}&longitude={LONGITUDE}"
+        "&current=us_aqi,pm2_5"
+        f"&timezone={TIMEZONE.replace('/', '%2F')}"
+    )
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "kindle-weather/1.0"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
+def aqi_category(aqi: int) -> str:
+    if aqi <= 50:
+        return "GOOD"
+    if aqi <= 100:
+        return "MODERATE"
+    if aqi <= 150:
+        return "SENSITIVE"
+    if aqi <= 200:
+        return "UNHEALTHY"
+    if aqi <= 300:
+        return "VERY BAD"
+    return "HAZARD"
 
 
 def compass_dir(deg: float) -> str:
@@ -240,7 +269,7 @@ def draw_weather_icon(draw: ImageDraw.ImageDraw, kind: str, is_day: bool, cx: in
 # ---------------------------------------------------------------------------
 # Main renderer
 # ---------------------------------------------------------------------------
-def render(data: dict, out_path: Path) -> None:
+def render(data: dict, out_path: Path, aqi_data: dict | None = None) -> None:
     img = Image.new("L", (WIDTH, HEIGHT), 255)
     draw = ImageDraw.Draw(img)
 
@@ -373,7 +402,7 @@ def render(data: dict, out_path: Path) -> None:
             draw.rounded_rectangle((bx0, by0, bx0 + fill_w, by0 + 10), radius=4, fill=(20 if pop >= 40 else 120))
 
     # -----------------------------------------------------------------------
-    # 4. 7-DAY RAINFALL HERO SECTION (BOTTOM HALF)
+    # 4. BOTTOM HALF: 7-DAY RAINFALL (WET WEEK) OR 7-DAY TEMP + AQI/UV (DRY WEEK)
     # -----------------------------------------------------------------------
     draw.line((margin, 846, right_x, 846), fill=0, width=5)
 
@@ -382,104 +411,195 @@ def render(data: dict, out_path: Path) -> None:
     daily_dates = daily["time"][:7]
     total_rain = sum(daily_rain)
 
-    # Section title (left)
-    draw.text((margin, 874), "7-DAY RAINFALL", font=font(46, bold=True), fill=0)
-    subtitle = "Predicted daily total (inches)" if total_rain >= 0.01 else "Dry week ahead — no rain predicted"
-    draw.text((margin, 934), subtitle, font=font(26), fill=90)
-
-    # Big Hero Total Badge (right)
     badge_w = 340
     badge_h = 104
     badge_x0 = right_x - badge_w
     badge_y0 = 872
-    draw.rounded_rectangle(
-        (badge_x0, badge_y0, right_x, badge_y0 + badge_h),
-        radius=16,
-        fill=0,
-    )
-    total_str = f'{total_rain:.2f}"'
     badge_mid_y = badge_y0 + badge_h // 2
-    draw.text((badge_x0 + 28, badge_mid_y), total_str, font=font(58, bold=True), fill=255, anchor="lm")
-    draw.text((right_x - 24, badge_mid_y - 14), "7-DAY", font=font(20, bold=True), fill=210, anchor="rm")
-    draw.text((right_x - 24, badge_mid_y + 14), "TOTAL", font=font(20, bold=True), fill=210, anchor="rm")
 
-    # Bar chart geometry
     chart_left = margin + 56
     chart_right = right_x
     chart_top = 1072
     chart_bottom = 1412
     chart_h = chart_bottom - chart_top
-
-    # Compute a clean Y-axis ceiling so tiny drizzles don't look like deluges
-    max_day = max(daily_rain) if daily_rain else 0.0
-    if max_day <= 0.85:
-        y_max = 1.0
-    elif max_day <= 1.3:
-        y_max = 1.5
-    elif max_day <= 1.8:
-        y_max = 2.0
-    else:
-        y_max = math.ceil((max_day * 1.15) * 2) / 2.0  # nearest 0.5"
-
-    # Subtle horizontal reference gridlines (50% and 100%)
-    for frac in (0.5, 1.0):
-        gy = int(chart_bottom - chart_h * frac)
-        # Dashed line
-        for x in range(chart_left, chart_right, 16):
-            draw.line((x, gy, min(x + 8, chart_right), gy), fill=190, width=2)
-        lbl_val = y_max * frac
-        lbl = f"{lbl_val:.2f}".rstrip("0").rstrip(".") + '"'
-        draw.text((chart_left - 12, gy), lbl, font=font(20), fill=120, anchor="rm")
-
-    # Baseline
-    draw.line((chart_left, chart_bottom, chart_right, chart_bottom), fill=0, width=3)
-
-    # 7 vertical bars
-    n_days = len(daily_rain)
+    n_days = len(daily_dates)
     day_col_w = (chart_right - chart_left) / max(1, n_days)
-    bar_w = int(day_col_w * 0.56)
 
-    for i in range(n_days):
-        rain = daily_rain[i]
-        pop = daily_pop[i]
-        dt = datetime.fromisoformat(daily_dates[i])
-        day_name = "TODAY" if i == 0 else dt.strftime("%a").upper()
-        date_lbl = dt.strftime("%b %d").replace(" 0", " ")
+    if total_rain >= 0.05:
+        # ---- WET WEEK: 7-DAY RAINFALL BAR CHART ----
+        draw.text((margin, 874), "7-DAY RAINFALL", font=font(46, bold=True), fill=0)
+        draw.text((margin, 934), "Predicted daily total (inches)", font=font(26), fill=90)
 
-        cx = int(chart_left + day_col_w * i + day_col_w / 2)
-        bx0 = cx - bar_w // 2
-        bx1 = cx + bar_w // 2
+        draw.rounded_rectangle(
+            (badge_x0, badge_y0, right_x, badge_y0 + badge_h),
+            radius=16,
+            fill=0,
+        )
+        total_str = f'{total_rain:.2f}"'
+        draw.text((badge_x0 + 28, badge_mid_y), total_str, font=font(58, bold=True), fill=255, anchor="lm")
+        draw.text((right_x - 24, badge_mid_y - 14), "7-DAY", font=font(20, bold=True), fill=210, anchor="rm")
+        draw.text((right_x - 24, badge_mid_y + 14), "TOTAL", font=font(20, bold=True), fill=210, anchor="rm")
 
-        if rain >= 0.01:
-            bh = max(12, int((rain / y_max) * chart_h))
-            by0 = chart_bottom - bh
-            # Solid black bar with crisp rounded top corners
-            draw.rounded_rectangle((bx0, by0, bx1, chart_bottom), radius=8, fill=15)
-            # Flatten bottom corners onto baseline
-            draw.rectangle((bx0, chart_bottom - 8, bx1, chart_bottom), fill=15)
-            val_lbl = f'{rain:.2f}"'
-            val_font = font(28, bold=True)
-            bbox = draw.textbbox((cx, by0 - 12), val_lbl, font=val_font, anchor="mb")
-            draw.rectangle((bbox[0] - 6, bbox[1] - 4, bbox[2] + 6, bbox[3] + 4), fill=255)
-            draw.text((cx, by0 - 12), val_lbl, font=val_font, fill=0, anchor="mb")
+        max_day = max(daily_rain) if daily_rain else 0.0
+        if max_day <= 0.85:
+            y_max = 1.0
+        elif max_day <= 1.3:
+            y_max = 1.5
+        elif max_day <= 1.8:
+            y_max = 2.0
         else:
-            # Subtle flat tick for 0" days
-            draw.rectangle((bx0, chart_bottom - 4, bx1, chart_bottom), fill=185)
-            draw.text((cx, chart_bottom - 14), '0"', font=font(24), fill=155, anchor="mb")
+            y_max = math.ceil((max_day * 1.15) * 2) / 2.0
 
-        # Day name below baseline
-        if i == 0:
-            # Subtle underline indicator for TODAY
-            draw.text((cx, chart_bottom + 20), day_name, font=font(26, bold=True), fill=0, anchor="ma")
+        for frac in (0.5, 1.0):
+            gy = int(chart_bottom - chart_h * frac)
+            for x in range(chart_left, chart_right, 16):
+                draw.line((x, gy, min(x + 8, chart_right), gy), fill=190, width=2)
+            lbl_val = y_max * frac
+            lbl = f"{lbl_val:.2f}".rstrip("0").rstrip(".") + '"'
+            draw.text((chart_left - 12, gy), lbl, font=font(20), fill=120, anchor="rm")
+
+        draw.line((chart_left, chart_bottom, chart_right, chart_bottom), fill=0, width=3)
+
+        bar_w = int(day_col_w * 0.56)
+        for i in range(n_days):
+            rain = daily_rain[i]
+            pop = daily_pop[i]
+            dt = datetime.fromisoformat(daily_dates[i])
+            day_name = "TODAY" if i == 0 else dt.strftime("%a").upper()
+            date_lbl = dt.strftime("%b %d").replace(" 0", " ")
+
+            cx = int(chart_left + day_col_w * i + day_col_w / 2)
+            bx0 = cx - bar_w // 2
+            bx1 = cx + bar_w // 2
+
+            if rain >= 0.01:
+                bh = max(12, int((rain / y_max) * chart_h))
+                by0 = chart_bottom - bh
+                draw.rounded_rectangle((bx0, by0, bx1, chart_bottom), radius=8, fill=15)
+                draw.rectangle((bx0, chart_bottom - 8, bx1, chart_bottom), fill=15)
+                val_lbl = f'{rain:.2f}"'
+                val_font = font(28, bold=True)
+                bbox = draw.textbbox((cx, by0 - 12), val_lbl, font=val_font, anchor="mb")
+                draw.rectangle((bbox[0] - 6, bbox[1] - 4, bbox[2] + 6, bbox[3] + 4), fill=255)
+                draw.text((cx, by0 - 12), val_lbl, font=val_font, fill=0, anchor="mb")
+            else:
+                draw.rectangle((bx0, chart_bottom - 4, bx1, chart_bottom), fill=185)
+                draw.text((cx, chart_bottom - 14), '0"', font=font(24), fill=155, anchor="mb")
+
+            draw.text((cx, chart_bottom + 20), day_name, font=font(26, bold=True), fill=(0 if i == 0 else 40), anchor="ma")
+            draw.text((cx, chart_bottom + 56), date_lbl, font=font(21), fill=105, anchor="ma")
+            pop_fill = 0 if pop >= 50 else 130
+            draw.text((cx, chart_bottom + 92), f"{pop}%", font=font(24, bold=(pop >= 50)), fill=pop_fill, anchor="ma")
+    else:
+        # ---- DRY WEEK: 7-DAY HIGH/LOW TEMP RANGE + US AQI & UV ----
+        uv_list = daily.get("uv_index_max") or []
+        today_uv = round(float(uv_list[0])) if uv_list and uv_list[0] is not None else None
+        uv_note = f"  ·  Peak UV {today_uv}" if today_uv is not None else ""
+
+        draw.text((margin, 874), "7-DAY OUTLOOK", font=font(46, bold=True), fill=0)
+        draw.text((margin, 934), f'Dry week (0.00" rain){uv_note}', font=font(26), fill=90)
+
+        # Top-right AQI badge
+        us_aqi = None
+        if aqi_data and isinstance(aqi_data.get("current"), dict):
+            raw_aqi = aqi_data["current"].get("us_aqi")
+            if raw_aqi is not None:
+                us_aqi = round(float(raw_aqi))
+
+        draw.rounded_rectangle(
+            (badge_x0, badge_y0, right_x, badge_y0 + badge_h),
+            radius=16,
+            fill=0,
+        )
+        if us_aqi is not None:
+            draw.text((badge_x0 + 30, badge_mid_y), str(us_aqi), font=font(58, bold=True), fill=255, anchor="lm")
+            draw.text((right_x - 24, badge_mid_y - 14), "US AQI", font=font(20, bold=True), fill=210, anchor="rm")
+            draw.text((right_x - 24, badge_mid_y + 14), aqi_category(us_aqi), font=font(20, bold=True), fill=255, anchor="rm")
         else:
-            draw.text((cx, chart_bottom + 20), day_name, font=font(26, bold=True), fill=40, anchor="ma")
+            draw.text((badge_x0 + 28, badge_mid_y), '0.00"', font=font(54, bold=True), fill=255, anchor="lm")
+            draw.text((right_x - 24, badge_mid_y - 14), "7-DAY", font=font(20, bold=True), fill=210, anchor="rm")
+            draw.text((right_x - 24, badge_mid_y + 14), "DRY", font=font(20, bold=True), fill=255, anchor="rm")
 
-        # Short date
-        draw.text((cx, chart_bottom + 56), date_lbl, font=font(21), fill=105, anchor="ma")
+        daily_hi = [round(float(x)) for x in daily["temperature_2m_max"][:7]]
+        daily_lo = [round(float(x)) for x in daily["temperature_2m_min"][:7]]
+        daily_codes = [int(x or 0) for x in daily["weather_code"][:7]]
 
-        # Rain probability %
-        pop_fill = 0 if pop >= 50 else 130
-        draw.text((cx, chart_bottom + 92), f"{pop}%", font=font(24, bold=(pop >= 50)), fill=pop_fill, anchor="ma")
+        t_min = min(daily_lo)
+        t_max = max(daily_hi)
+        # Pad vertical scale to nice 10-degree boundaries with room for labels
+        y_lo = math.floor((t_min - 5) / 10) * 10
+        y_hi = math.ceil((t_max + 5) / 10) * 10
+        if y_hi - y_lo < 20:
+            y_hi = y_lo + 20
+
+        range_top = chart_top + 28
+        range_bot = chart_bottom - 38
+        range_h = range_bot - range_top
+
+        def temp_to_y(t: float) -> int:
+            return int(range_bot - ((t - y_lo) / (y_hi - y_lo)) * range_h)
+
+        # Horizontal dashed gridlines at clean 20° or 10° intervals
+        step = 20 if (y_hi - y_lo) > 40 else 10
+        first_tick = math.ceil(y_lo / step) * step
+        for tick in range(first_tick, y_hi + 1, step):
+            gy = temp_to_y(tick)
+            if range_top - 10 <= gy <= range_bot + 10:
+                for x in range(chart_left, chart_right, 16):
+                    draw.line((x, gy, min(x + 8, chart_right), gy), fill=195, width=2)
+                draw.text((chart_left - 12, gy), f"{tick}°", font=font(20), fill=120, anchor="rm")
+
+        draw.line((chart_left, chart_bottom, chart_right, chart_bottom), fill=0, width=3)
+
+        pill_w = 34
+        short_conds = {
+            "clear": "Clear",
+            "partly_cloudy": "Pt Cldy",
+            "cloudy": "Cloudy",
+            "fog": "Fog",
+            "drizzle": "Drizzle",
+            "rain": "Rain",
+            "heavy_rain": "Rain",
+            "snow": "Snow",
+            "storm": "Storm",
+        }
+        for i in range(n_days):
+            hi = daily_hi[i]
+            lo = daily_lo[i]
+            dt = datetime.fromisoformat(daily_dates[i])
+            day_name = "TODAY" if i == 0 else dt.strftime("%a").upper()
+            date_lbl = dt.strftime("%b %d").replace(" 0", " ")
+            _, kind = WMO_CODES.get(daily_codes[i], ("Clear", "clear"))
+            cond_short = short_conds.get(kind, "Clear")
+
+            cx = int(chart_left + day_col_w * i + day_col_w / 2)
+            y_top = temp_to_y(hi)
+            y_bot = temp_to_y(lo)
+            if y_bot - y_top < 18:
+                mid = (y_top + y_bot) // 2
+                y_top, y_bot = mid - 9, mid + 9
+
+            px0 = cx - pill_w // 2
+            px1 = cx + pill_w // 2
+            draw.rounded_rectangle((px0, y_top, px1, y_bot), radius=pill_w // 2, fill=(10 if i == 0 else 45))
+
+            # High label above pill (with white knockout over dashed lines)
+            hi_str = f"{hi}°"
+            hi_f = font(30, bold=True)
+            hb = draw.textbbox((cx, y_top - 10), hi_str, font=hi_f, anchor="mb")
+            draw.rectangle((hb[0] - 6, hb[1] - 3, hb[2] + 6, hb[3] + 3), fill=255)
+            draw.text((cx, y_top - 10), hi_str, font=hi_f, fill=0, anchor="mb")
+
+            # Low label below pill (with white knockout)
+            lo_str = f"{lo}°"
+            lo_f = font(26)
+            lb = draw.textbbox((cx, y_bot + 10), lo_str, font=lo_f, anchor="ma")
+            draw.rectangle((lb[0] - 6, lb[1] - 3, lb[2] + 6, lb[3] + 3), fill=255)
+            draw.text((cx, y_bot + 10), lo_str, font=lo_f, fill=75, anchor="ma")
+
+            draw.text((cx, chart_bottom + 20), day_name, font=font(26, bold=True), fill=(0 if i == 0 else 40), anchor="ma")
+            draw.text((cx, chart_bottom + 56), date_lbl, font=font(21), fill=105, anchor="ma")
+            draw.text((cx, chart_bottom + 92), cond_short, font=font(22, bold=(i == 0)), fill=70, anchor="ma")
 
     # -----------------------------------------------------------------------
     # 5. FOOTER
@@ -493,9 +613,16 @@ def render(data: dict, out_path: Path) -> None:
 
 
 def main() -> int:
-    out = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("output/weather.png")
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    flags = {a for a in sys.argv[1:] if a.startswith("--")}
+    out = Path(args[0]) if args else Path("output/weather.png")
     data = fetch_weather()
-    render(data, out)
+    aqi_data = fetch_aqi()
+    if "--simulate-dry" in flags:
+        data["daily"]["precipitation_sum"] = [0.0] * 7
+        data["daily"]["precipitation_probability_max"] = [0] * 7
+        data["daily"]["weather_code"] = [0, 1, 2, 0, 0, 45, 1]
+    render(data, out, aqi_data=aqi_data)
     print(f"Rendered {out} ({WIDTH}x{HEIGHT})")
     return 0
 

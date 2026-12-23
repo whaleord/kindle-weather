@@ -1,0 +1,504 @@
+#!/usr/bin/env python3
+"""Render a 1236x1648 e-ink weather dashboard PNG for Kindle Paperwhite 5 (11th Gen).
+
+Focused on:
+  1. Right-now conditions (temp, feels like, today's H/L, wind, humidity, rain now, sunrise/sunset)
+  2. Next 12 hours glanceable strip
+  3. 7-day predicted rainfall total + daily bar chart breakdown
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import sys
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from PIL import Image, ImageDraw, ImageFont
+
+# ---------------------------------------------------------------------------
+# Configuration (Rohnert Park, CA 94928)
+# ---------------------------------------------------------------------------
+LOCATION_NAME = os.environ.get("WEATHER_LOCATION", "ROHNERT PARK, CA")
+ZIP_CODE = os.environ.get("WEATHER_ZIP", "94928")
+LATITUDE = float(os.environ.get("WEATHER_LAT", "38.3396"))
+LONGITUDE = float(os.environ.get("WEATHER_LON", "-122.7011"))
+TIMEZONE = os.environ.get("WEATHER_TZ", "America/Los_Angeles")
+
+WIDTH = 1236
+HEIGHT = 1648
+
+WMO_CODES: dict[int, tuple[str, str]] = {
+    0: ("Clear", "clear"),
+    1: ("Mostly Clear", "partly_cloudy"),
+    2: ("Partly Cloudy", "partly_cloudy"),
+    3: ("Overcast", "cloudy"),
+    45: ("Fog", "fog"),
+    48: ("Freezing Fog", "fog"),
+    51: ("Light Drizzle", "drizzle"),
+    53: ("Drizzle", "drizzle"),
+    55: ("Heavy Drizzle", "drizzle"),
+    56: ("Freezing Drizzle", "drizzle"),
+    57: ("Freezing Drizzle", "drizzle"),
+    61: ("Light Rain", "rain"),
+    63: ("Rain", "rain"),
+    65: ("Heavy Rain", "heavy_rain"),
+    66: ("Freezing Rain", "rain"),
+    67: ("Heavy Frz Rain", "heavy_rain"),
+    71: ("Light Snow", "snow"),
+    73: ("Snow", "snow"),
+    75: ("Heavy Snow", "snow"),
+    77: ("Snow Grains", "snow"),
+    80: ("Light Showers", "rain"),
+    81: ("Rain Showers", "rain"),
+    82: ("Heavy Showers", "heavy_rain"),
+    85: ("Snow Showers", "snow"),
+    86: ("Heavy Snow", "snow"),
+    95: ("Thunderstorm", "storm"),
+    96: ("Thunderstorm", "storm"),
+    99: ("Severe Storm", "storm"),
+}
+
+
+# ---------------------------------------------------------------------------
+# Font helpers
+# ---------------------------------------------------------------------------
+def _find_font(bold: bool = False) -> str | None:
+    here = Path(__file__).resolve().parent
+    candidates = (
+        [
+            here / "fonts" / "Inter-Bold.ttf",
+            Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+            Path("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"),
+            Path("C:/Windows/Fonts/segoeuib.ttf"),
+            Path("C:/Windows/Fonts/arialbd.ttf"),
+        ]
+        if bold
+        else [
+            here / "fonts" / "Inter-Regular.ttf",
+            Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+            Path("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
+            Path("C:/Windows/Fonts/segoeui.ttf"),
+            Path("C:/Windows/Fonts/arial.ttf"),
+        ]
+    )
+    for p in candidates:
+        if p.exists():
+            return str(p)
+    return None
+
+
+FONT_REG_PATH = _find_font(bold=False)
+FONT_BOLD_PATH = _find_font(bold=True)
+
+
+def font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    path = FONT_BOLD_PATH if bold else FONT_REG_PATH
+    if path:
+        return ImageFont.truetype(path, size)
+    return ImageFont.load_default()
+
+
+# ---------------------------------------------------------------------------
+# Data fetching
+# ---------------------------------------------------------------------------
+def fetch_weather() -> dict:
+    url = (
+        "https://api.open-meteo.com/v1/forecast"
+        f"?latitude={LATITUDE}&longitude={LONGITUDE}"
+        "&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,"
+        "precipitation,weather_code,wind_speed_10m,wind_direction_10m"
+        "&hourly=temperature_2m,precipitation_probability,precipitation,weather_code"
+        "&daily=weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,"
+        "precipitation_sum,precipitation_probability_max"
+        "&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch"
+        f"&timezone={TIMEZONE.replace('/', '%2F')}"
+        "&forecast_days=7"
+    )
+    req = urllib.request.Request(url, headers={"User-Agent": "kindle-weather/1.0"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def compass_dir(deg: float) -> str:
+    dirs = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
+    return dirs[int((deg + 22.5) // 45) % 8]
+
+
+def fmt_time_12h(iso_str: str) -> str:
+    dt = datetime.fromisoformat(iso_str)
+    hour = dt.hour % 12 or 12
+    ampm = "AM" if dt.hour < 12 else "PM"
+    return f"{hour}:{dt.minute:02d} {ampm}"
+
+
+def fmt_hour_short(iso_str: str) -> str:
+    dt = datetime.fromisoformat(iso_str)
+    hour = dt.hour % 12 or 12
+    ampm = "AM" if dt.hour < 12 else "PM"
+    return f"{hour} {ampm}"
+
+
+# ---------------------------------------------------------------------------
+# Vector Weather Icons (crisp e-ink shapes)
+# ---------------------------------------------------------------------------
+def _draw_cloud(draw: ImageDraw.ImageDraw, cx: int, cy: int, scale: float = 1.0, fill: int = 235, outline: int = 0) -> None:
+    s = scale
+    # Build a clean puffy cloud silhouette using overlapping circles + base rect
+    parts = [
+        (cx - int(48 * s), cy + int(8 * s), int(34 * s)),
+        (cx - int(14 * s), cy - int(18 * s), int(44 * s)),
+        (cx + int(34 * s), cy - int(4 * s), int(36 * s)),
+        (cx + int(56 * s), cy + int(14 * s), int(26 * s)),
+    ]
+    w = max(5, int(7 * s))
+    # Outer stroke
+    for px, py, r in parts:
+        draw.ellipse((px - r - w, py - r - w, px + r + w, py + r + w), fill=outline)
+    draw.rectangle(
+        (cx - int(48 * s), cy + int(4 * s), cx + int(56 * s), cy + int(40 * s) + w),
+        fill=outline,
+    )
+    # Inner fill
+    for px, py, r in parts:
+        draw.ellipse((px - r, py - r, px + r, py + r), fill=fill)
+    draw.rectangle(
+        (cx - int(48 * s), cy + int(4 * s), cx + int(56 * s), cy + int(40 * s)),
+        fill=fill,
+    )
+
+
+def _draw_sun(draw: ImageDraw.ImageDraw, cx: int, cy: int, r: int = 44) -> None:
+    # Rays
+    for i in range(8):
+        ang = i * math.pi / 4
+        x1 = cx + math.cos(ang) * (r + 14)
+        y1 = cy + math.sin(ang) * (r + 14)
+        x2 = cx + math.cos(ang) * (r + 36)
+        y2 = cy + math.sin(ang) * (r + 36)
+        draw.line((x1, y1, x2, y2), fill=0, width=8)
+    draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=255, outline=0, width=8)
+
+
+def _draw_moon(draw: ImageDraw.ImageDraw, cx: int, cy: int, r: int = 56) -> None:
+    draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=0)
+    draw.ellipse((cx - r + 26, cy - r - 14, cx + r + 26, cy + r - 14), fill=255)
+
+
+def draw_weather_icon(draw: ImageDraw.ImageDraw, kind: str, is_day: bool, cx: int, cy: int) -> None:
+    if kind == "clear":
+        if is_day:
+            _draw_sun(draw, cx, cy, r=46)
+        else:
+            _draw_moon(draw, cx, cy, r=54)
+    elif kind == "partly_cloudy":
+        if is_day:
+            _draw_sun(draw, cx + 36, cy - 34, r=30)
+        else:
+            _draw_moon(draw, cx + 38, cy - 34, r=34)
+        _draw_cloud(draw, cx - 8, cy + 16, scale=0.95, fill=245, outline=0)
+    elif kind == "cloudy":
+        _draw_cloud(draw, cx + 22, cy - 20, scale=0.78, fill=210, outline=60)
+        _draw_cloud(draw, cx - 10, cy + 12, scale=1.0, fill=245, outline=0)
+    elif kind == "fog":
+        _draw_cloud(draw, cx, cy - 18, scale=0.9, fill=235, outline=0)
+        for i, dy in enumerate([34, 54, 74]):
+            inset = 12 if i % 2 else 0
+            draw.line((cx - 72 + inset, cy + dy, cx + 72 - inset, cy + dy), fill=60, width=7)
+    elif kind in ("drizzle", "rain", "heavy_rain"):
+        _draw_cloud(draw, cx, cy - 22, scale=0.98, fill=230 if kind != "heavy_rain" else 190, outline=0)
+        offsets = [-46, -15, 16, 47] if kind == "heavy_rain" else [-36, 0, 36]
+        drop_len = 36 if kind == "heavy_rain" else (28 if kind == "rain" else 18)
+        w = 8 if kind == "heavy_rain" else 7
+        for i, dx in enumerate(offsets):
+            y0 = cy + 32 + (10 if i % 2 else 0)
+            draw.line((cx + dx, y0, cx + dx - 10, y0 + drop_len), fill=0, width=w)
+    elif kind == "snow":
+        _draw_cloud(draw, cx, cy - 22, scale=0.95, fill=240, outline=0)
+        for dx, dy in [(-38, 42), (0, 52), (38, 42), (-19, 70), (19, 70)]:
+            draw.ellipse((cx + dx - 6, cy + dy - 6, cx + dx + 6, cy + dy + 6), fill=0)
+    elif kind == "storm":
+        _draw_cloud(draw, cx, cy - 26, scale=0.98, fill=175, outline=0)
+        # Lightning bolt
+        bolt = [
+            (cx + 6, cy + 16),
+            (cx - 18, cy + 54),
+            (cx + 2, cy + 54),
+            (cx - 12, cy + 92),
+            (cx + 26, cy + 44),
+            (cx + 4, cy + 44),
+        ]
+        draw.polygon(bolt, fill=0)
+    else:
+        _draw_cloud(draw, cx, cy, scale=1.0)
+
+
+# ---------------------------------------------------------------------------
+# Main renderer
+# ---------------------------------------------------------------------------
+def render(data: dict, out_path: Path) -> None:
+    img = Image.new("L", (WIDTH, HEIGHT), 255)
+    draw = ImageDraw.Draw(img)
+
+    tz = ZoneInfo(TIMEZONE)
+    now = datetime.now(tz)
+
+    cur = data["current"]
+    daily = data["daily"]
+    hourly = data["hourly"]
+
+    cur_temp = round(cur["temperature_2m"])
+    feels_like = round(cur["apparent_temperature"])
+    humidity = round(cur["relative_humidity_2m"])
+    wind_speed = round(cur["wind_speed_10m"])
+    wind_dir = compass_dir(cur["wind_direction_10m"])
+    cur_precip = float(cur.get("precipitation", 0.0) or 0.0)
+    cur_code = int(cur["weather_code"])
+    is_day = bool(cur.get("is_day", 1))
+    cond_label, icon_kind = WMO_CODES.get(cur_code, ("Cloudy", "cloudy"))
+
+    today_hi = round(daily["temperature_2m_max"][0])
+    today_lo = round(daily["temperature_2m_min"][0])
+
+    # Choose next sunrise or sunset
+    sunrise_dt = datetime.fromisoformat(daily["sunrise"][0]).replace(tzinfo=tz)
+    sunset_dt = datetime.fromisoformat(daily["sunset"][0]).replace(tzinfo=tz)
+    if now < sunrise_dt:
+        sun_label, sun_val = "SUNRISE", fmt_time_12h(daily["sunrise"][0])
+    elif now < sunset_dt:
+        sun_label, sun_val = "SUNSET", fmt_time_12h(daily["sunset"][0])
+    else:
+        sun_label = "SUNRISE"
+        sun_val = fmt_time_12h(daily["sunrise"][1]) if len(daily["sunrise"]) > 1 else fmt_time_12h(daily["sunrise"][0])
+
+    margin = 64
+    right_x = WIDTH - margin
+
+    # -----------------------------------------------------------------------
+    # 1. HEADER BAR
+    # -----------------------------------------------------------------------
+    draw.text((margin, 46), LOCATION_NAME, font=font(34, bold=True), fill=0)
+    loc_w = draw.textlength(LOCATION_NAME, font=font(34, bold=True))
+    draw.text((margin + loc_w + 16, 51), f"·  {ZIP_CODE}", font=font(27), fill=100)
+
+    date_str = now.strftime("%a, %b %d").upper()
+    time_str = fmt_time_12h(now.isoformat())
+    header_right = f"{date_str}  ·  {time_str}"
+    draw.text((right_x, 51), header_right, font=font(27), fill=75, anchor="ra")
+    draw.line((margin, 112, right_x, 112), fill=0, width=3)
+
+    # -----------------------------------------------------------------------
+    # 2. RIGHT NOW HERO
+    # -----------------------------------------------------------------------
+    temp_str = f"{cur_temp}°"
+    draw.text((margin - 8, 128), temp_str, font=font(235, bold=True), fill=0)
+
+    sub_str = f"Feels like {feels_like}°   ·   H {today_hi}°   L {today_lo}°"
+    draw.text((margin, 398), sub_str, font=font(34), fill=55)
+
+    # Right side: Vector weather icon + condition text
+    icon_cx = WIDTH - 250
+    icon_cy = 258
+    draw_weather_icon(draw, icon_kind, is_day, icon_cx, icon_cy)
+    draw.text((icon_cx, 396), cond_label, font=font(38, bold=True), fill=0, anchor="ma")
+
+    # 4-column right-now metrics bar
+    bar_top = 474
+    bar_bot = 602
+    draw.line((margin, bar_top, right_x, bar_top), fill=170, width=2)
+    draw.line((margin, bar_bot, right_x, bar_bot), fill=170, width=2)
+
+    rain_now_str = f'{cur_precip:.2f}"/hr' if cur_precip >= 0.01 else "Dry"
+    metrics = [
+        ("WIND", f"{wind_speed} mph {wind_dir}"),
+        ("HUMIDITY", f"{humidity}%"),
+        ("RAIN NOW", rain_now_str),
+        (sun_label, sun_val),
+    ]
+    col_w = (right_x - margin) / 4
+    for idx, (lbl, val) in enumerate(metrics):
+        cx = int(margin + col_w * idx + col_w / 2)
+        if idx > 0:
+            vx = int(margin + col_w * idx)
+            draw.line((vx, bar_top + 18, vx, bar_bot - 18), fill=200, width=2)
+        draw.text((cx, bar_top + 22), lbl, font=font(21, bold=True), fill=100, anchor="ma")
+        draw.text((cx, bar_top + 60), val, font=font(34, bold=True), fill=0, anchor="ma")
+
+    # -----------------------------------------------------------------------
+    # 3. NEXT 12 HOURS STRIP (6 steps, every 2 hours)
+    # -----------------------------------------------------------------------
+    draw.text((margin, 632), "NEXT 12 HOURS", font=font(22, bold=True), fill=95)
+
+    # Find first hourly slot >= current hour
+    cur_hour_str = now.strftime("%Y-%m-%dT%H:00")
+    start_idx = 0
+    for i, t in enumerate(hourly["time"]):
+        if t >= cur_hour_str:
+            start_idx = i + 1  # start at next hour
+            break
+
+    slots = []
+    for step in range(6):
+        hi = start_idx + step * 2
+        if hi < len(hourly["time"]):
+            slots.append(
+                (
+                    fmt_hour_short(hourly["time"][hi]),
+                    round(hourly["temperature_2m"][hi]),
+                    int(hourly["precipitation_probability"][hi] or 0),
+                    float(hourly["precipitation"][hi] or 0.0),
+                )
+            )
+
+    strip_top = 672
+    slot_w = (right_x - margin) / max(1, len(slots))
+    for idx, (t_lbl, t_val, pop, prec) in enumerate(slots):
+        cx = int(margin + slot_w * idx + slot_w / 2)
+        draw.text((cx, strip_top), t_lbl, font=font(24, bold=True), fill=80, anchor="ma")
+        draw.text((cx, strip_top + 36), f"{t_val}°", font=font(42, bold=True), fill=0, anchor="ma")
+        pop_text = f"{pop}%" if prec < 0.01 else f'{pop}% · {prec:.2f}"'
+        draw.text((cx, strip_top + 92), pop_text, font=font(22, bold=(pop >= 50)), fill=(0 if pop >= 50 else 105), anchor="ma")
+
+        # Mini rain probability bar
+        bar_w = int(slot_w - 42)
+        bx0 = cx - bar_w // 2
+        by0 = strip_top + 128
+        draw.rounded_rectangle((bx0, by0, bx0 + bar_w, by0 + 10), radius=4, fill=230)
+        if pop > 0:
+            fill_w = max(8, int(bar_w * pop / 100))
+            draw.rounded_rectangle((bx0, by0, bx0 + fill_w, by0 + 10), radius=4, fill=(20 if pop >= 40 else 120))
+
+    # -----------------------------------------------------------------------
+    # 4. 7-DAY RAINFALL HERO SECTION (BOTTOM HALF)
+    # -----------------------------------------------------------------------
+    draw.line((margin, 846, right_x, 846), fill=0, width=5)
+
+    daily_rain = [float(x or 0.0) for x in daily["precipitation_sum"][:7]]
+    daily_pop = [int(x or 0) for x in daily["precipitation_probability_max"][:7]]
+    daily_dates = daily["time"][:7]
+    total_rain = sum(daily_rain)
+
+    # Section title (left)
+    draw.text((margin, 874), "7-DAY RAINFALL", font=font(46, bold=True), fill=0)
+    subtitle = "Predicted daily total (inches)" if total_rain >= 0.01 else "Dry week ahead — no rain predicted"
+    draw.text((margin, 934), subtitle, font=font(26), fill=90)
+
+    # Big Hero Total Badge (right)
+    badge_w = 340
+    badge_h = 104
+    badge_x0 = right_x - badge_w
+    badge_y0 = 872
+    draw.rounded_rectangle(
+        (badge_x0, badge_y0, right_x, badge_y0 + badge_h),
+        radius=16,
+        fill=0,
+    )
+    total_str = f'{total_rain:.2f}"'
+    badge_mid_y = badge_y0 + badge_h // 2
+    draw.text((badge_x0 + 28, badge_mid_y), total_str, font=font(58, bold=True), fill=255, anchor="lm")
+    draw.text((right_x - 24, badge_mid_y - 14), "7-DAY", font=font(20, bold=True), fill=210, anchor="rm")
+    draw.text((right_x - 24, badge_mid_y + 14), "TOTAL", font=font(20, bold=True), fill=210, anchor="rm")
+
+    # Bar chart geometry
+    chart_left = margin + 56
+    chart_right = right_x
+    chart_top = 1072
+    chart_bottom = 1412
+    chart_h = chart_bottom - chart_top
+
+    # Compute a clean Y-axis ceiling so tiny drizzles don't look like deluges
+    max_day = max(daily_rain) if daily_rain else 0.0
+    if max_day <= 0.85:
+        y_max = 1.0
+    elif max_day <= 1.3:
+        y_max = 1.5
+    elif max_day <= 1.8:
+        y_max = 2.0
+    else:
+        y_max = math.ceil((max_day * 1.15) * 2) / 2.0  # nearest 0.5"
+
+    # Subtle horizontal reference gridlines (50% and 100%)
+    for frac in (0.5, 1.0):
+        gy = int(chart_bottom - chart_h * frac)
+        # Dashed line
+        for x in range(chart_left, chart_right, 16):
+            draw.line((x, gy, min(x + 8, chart_right), gy), fill=190, width=2)
+        lbl_val = y_max * frac
+        lbl = f"{lbl_val:.2f}".rstrip("0").rstrip(".") + '"'
+        draw.text((chart_left - 12, gy), lbl, font=font(20), fill=120, anchor="rm")
+
+    # Baseline
+    draw.line((chart_left, chart_bottom, chart_right, chart_bottom), fill=0, width=3)
+
+    # 7 vertical bars
+    n_days = len(daily_rain)
+    day_col_w = (chart_right - chart_left) / max(1, n_days)
+    bar_w = int(day_col_w * 0.56)
+
+    for i in range(n_days):
+        rain = daily_rain[i]
+        pop = daily_pop[i]
+        dt = datetime.fromisoformat(daily_dates[i])
+        day_name = "TODAY" if i == 0 else dt.strftime("%a").upper()
+        date_lbl = dt.strftime("%b %d").replace(" 0", " ")
+
+        cx = int(chart_left + day_col_w * i + day_col_w / 2)
+        bx0 = cx - bar_w // 2
+        bx1 = cx + bar_w // 2
+
+        if rain >= 0.01:
+            bh = max(12, int((rain / y_max) * chart_h))
+            by0 = chart_bottom - bh
+            # Solid black bar with crisp rounded top corners
+            draw.rounded_rectangle((bx0, by0, bx1, chart_bottom), radius=8, fill=15)
+            # Flatten bottom corners onto baseline
+            draw.rectangle((bx0, chart_bottom - 8, bx1, chart_bottom), fill=15)
+            val_lbl = f'{rain:.2f}"'
+            val_font = font(28, bold=True)
+            bbox = draw.textbbox((cx, by0 - 12), val_lbl, font=val_font, anchor="mb")
+            draw.rectangle((bbox[0] - 6, bbox[1] - 4, bbox[2] + 6, bbox[3] + 4), fill=255)
+            draw.text((cx, by0 - 12), val_lbl, font=val_font, fill=0, anchor="mb")
+        else:
+            # Subtle flat tick for 0" days
+            draw.rectangle((bx0, chart_bottom - 4, bx1, chart_bottom), fill=185)
+            draw.text((cx, chart_bottom - 14), '0"', font=font(24), fill=155, anchor="mb")
+
+        # Day name below baseline
+        if i == 0:
+            # Subtle underline indicator for TODAY
+            draw.text((cx, chart_bottom + 20), day_name, font=font(26, bold=True), fill=0, anchor="ma")
+        else:
+            draw.text((cx, chart_bottom + 20), day_name, font=font(26, bold=True), fill=40, anchor="ma")
+
+        # Short date
+        draw.text((cx, chart_bottom + 56), date_lbl, font=font(21), fill=105, anchor="ma")
+
+        # Rain probability %
+        pop_fill = 0 if pop >= 50 else 130
+        draw.text((cx, chart_bottom + 92), f"{pop}%", font=font(24, bold=(pop >= 50)), fill=pop_fill, anchor="ma")
+
+    # -----------------------------------------------------------------------
+    # 5. FOOTER
+    # -----------------------------------------------------------------------
+    draw.line((margin, 1574, right_x, 1574), fill=200, width=2)
+    draw.text((margin, 1590), "Open-Meteo  ·  94928 Rohnert Park", font=font(20), fill=115)
+    draw.text((right_x, 1590), f"Updated {time_str}", font=font(20), fill=115, anchor="ra")
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    img.save(out_path, format="PNG", optimize=True)
+
+
+def main() -> int:
+    out = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("output/weather.png")
+    data = fetch_weather()
+    render(data, out)
+    print(f"Rendered {out} ({WIDTH}x{HEIGHT})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

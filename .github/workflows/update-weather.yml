@@ -1,0 +1,74 @@
+name: Update Kindle Weather PNG
+
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "render_weather.py"
+      - ".github/workflows/update-weather.yml"
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: true
+
+jobs:
+  build-and-deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pillow tzdata
+
+      - name: Render weather dashboard PNG
+        run: |
+          mkdir -p _site
+          python render_weather.py _site/weather.png
+          cat <<'EOF' > _site/index.html
+          <!doctype html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>Kindle Weather — Rohnert Park 94928</title>
+            <style>
+              body { margin: 0; background: #111; display: grid; place-items: center; min-height: 100vh; }
+              img { max-height: 96vh; max-width: 96vw; box-shadow: 0 12px 40px rgba(0,0,0,0.6); border-radius: 10px; }
+            </style>
+          </head>
+          <body>
+            <img src="weather.png" alt="Kindle Weather Dashboard">
+          </body>
+          </html>
+          EOF
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: "_site"
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

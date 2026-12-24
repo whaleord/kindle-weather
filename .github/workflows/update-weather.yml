@@ -1,9 +1,6 @@
 name: Update Kindle Weather PNG
 
 on:
-  schedule:
-    # Off-peak minutes avoid GitHub Actions' :00/:15/:30/:45 thundering herd
-    - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
   push:
     branches: [main]

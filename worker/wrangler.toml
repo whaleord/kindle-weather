@@ -1,0 +1,6 @@
+name = "kindle-weather-cron"
+main = "src/index.js"
+compatibility_date = "2025-12-01"
+
+[triggers]
+crons = ["*/15 * * * *"]

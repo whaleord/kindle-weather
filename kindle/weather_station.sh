@@ -1,74 +1,99 @@
 #!/bin/sh
-# Kindle Paperwhite 5 (11th Gen, 1236x1648) Weather Station loop
-# Fetches the latest GitHub Pages weather PNG, renders it full-screen with no sleep badge,
-# and suspends to RAM via rtcwake between refreshes.
+# Kindle Paperwhite 5 (11th Gen, 1236x1648) Weather Station daemon
+# - Stops stock Kindle UI (lab126_gui) so the sleep patch/screensaver never appears
+# - Fetches https://whaleord.github.io/kindle-weather/weather.png every 15 min (6 AM - 11 PM)
+# - Deep-sleeps overnight (11 PM - 6 AM) via hardware rtcwake to maximize battery life
+# - Hold power button (~7-10s) to reboot back into normal Kindle mode anytime
 
 WEATHER_URL="https://whaleord.github.io/kindle-weather/weather.png"
 IMG_TMP="/tmp/weather_new.png"
 IMG_CUR="/tmp/weather.png"
-REFRESH_SECS=1800   # 30 minutes
 PID_FILE="/tmp/weather_station.pid"
-LOG_FILE="/mnt/us/weather_station.log"
+LOG_FILE="/mnt/us/weather_station/weather.log"
+FBINK="/mnt/us/koreader/fbink"
+
+DAY_REFRESH_SECS=900    # 15 minutes (6:00 AM - 10:59 PM)
+NIGHT_START_HOUR=23     # 11:00 PM
+NIGHT_END_HOUR=6        # 6:00 AM
+
+mkdir -p /mnt/us/weather_station
 
 log() {
+    # Keep log compact (last ~200 lines)
+    if [ -f "$LOG_FILE" ] && [ "$(wc -l < "$LOG_FILE" 2>/dev/null || echo 0)" -gt 250 ]; then
+        tail -n 100 "$LOG_FILE" > "${LOG_FILE}.tmp" && mv -f "${LOG_FILE}.tmp" "$LOG_FILE"
+    fi
     echo "$(date '+%Y-%m-%d %H:%M:%S') $1" >> "$LOG_FILE"
 }
 
-# Find fbink (bundled with KOReader) or fall back to built-in eips
-FBINK=""
-for cand in /mnt/us/koreader/fbink /usr/bin/fbink /mnt/us/extensions/MRInstaller/bin/PW2/fbink; do
-    if [ -x "$cand" ]; then
-        FBINK="$cand"
-        break
-    fi
-done
-
 draw_image() {
-    if [ -n "$FBINK" ]; then
-        "$FBINK" -c -f -g "file=$1,w=1236,h=1648,dither"
+    if [ -x "$FBINK" ]; then
+        "$FBINK" -q -c -f -g "file=$1,w=1236,h=1648"
+        BATT="$(gasgauge-info -c 2>/dev/null || true)"
+        if [ -n "$BATT" ]; then
+            "$FBINK" -q -m -y -1 -S 2 "Batt ${BATT}" 2>/dev/null || true
+        fi
     else
         eips -c
         eips -g "$1"
     fi
 }
 
-draw_status() {
-    if [ -n "$FBINK" ]; then
-        "$FBINK" -q -x 2 -y 1 "$1"
+calc_sleep_secs() {
+    # Strip leading zeros safely for sh arithmetic
+    H="$(date +%H | sed 's/^0*//')"
+    M="$(date +%M | sed 's/^0*//')"
+    S="$(date +%S | sed 's/^0*//')"
+    H="${H:-0}"
+    M="${M:-0}"
+    S="${S:-0}"
+
+    if [ "$H" -ge "$NIGHT_START_HOUR" ]; then
+        # Sleep from now until tomorrow 06:00
+        NOW_SECS=$(( H * 3600 + M * 60 + S ))
+        TARGET_SECS=$(( (24 + NIGHT_END_HOUR) * 3600 ))
+        echo $(( TARGET_SECS - NOW_SECS ))
+    elif [ "$H" -lt "$NIGHT_END_HOUR" ]; then
+        # Sleep from now until today 06:00
+        NOW_SECS=$(( H * 3600 + M * 60 + S ))
+        TARGET_SECS=$(( NIGHT_END_HOUR * 3600 ))
+        echo $(( TARGET_SECS - NOW_SECS ))
     else
-        eips 2 1 "$1"
+        echo "$DAY_REFRESH_SECS"
     fi
 }
 
-cleanup() {
-    log "Exiting Weather Station, restarting framework..."
-    rm -f "$PID_FILE"
-    lipc-set-prop com.lab126.powerd preventScreenSaver 0 2>/dev/null || true
-    start framework 2>/dev/null || start lab126_gui 2>/dev/null || true
-    exit 0
-}
-trap cleanup INT TERM
-
+# Prevent duplicate instances
+if [ -f "$PID_FILE" ]; then
+    OLD_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
+    if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
+        kill "$OLD_PID" 2>/dev/null || true
+        sleep 1
+    fi
+fi
 echo $$ > "$PID_FILE"
-log "Starting Weather Station (fbink=${FBINK:-none})"
 
-# Stop stock Kindle UI so the sleep patch / screensaver never draws over our image
+log "Starting Weather Station (PID=$$)"
+
+# Stop KOReader if running, then stop stock Kindle UI (lab126_gui) cleanly
+# Trap SIGTERM while stopping lab126_gui so we don't get killed by its teardown
+trap "" TERM
 lipc-set-prop com.lab126.powerd preventScreenSaver 1 2>/dev/null || true
-stop framework 2>/dev/null || true
+killall reader.lua 2>/dev/null || true
 stop lab126_gui 2>/dev/null || true
-sleep 2
+usleep 1250000 2>/dev/null || sleep 2
+trap - TERM
 
-# Turn off frontlight to save battery (adjust to e.g. 2 if you want a faint glow)
+# Turn off frontlight so battery lasts weeks
 lipc-set-prop com.lab126.powerd flIntensity 0 2>/dev/null || true
 
 while true; do
-    # Ensure Wi-Fi is awake
-    lipc-set-prop com.lab126.wifid enable 1 2>/dev/null || true
+    # Wake Wi-Fi
     lipc-set-prop com.lab126.cmd wirelessEnable 1 2>/dev/null || true
 
-    # Wait up to 30s for Wi-Fi connection
+    # Wait up to 35s for Wi-Fi
     CONNECTED=0
-    for i in $(seq 1 15); do
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18; do
         if ping -c 1 -W 2 1.1.1.1 >/dev/null 2>&1; then
             CONNECTED=1
             break
@@ -80,23 +105,26 @@ while true; do
         if curl -fsSL --max-time 25 "${WEATHER_URL}?t=$(date +%s)" -o "$IMG_TMP" 2>>"$LOG_FILE"; then
             mv -f "$IMG_TMP" "$IMG_CUR"
             draw_image "$IMG_CUR"
-            log "Updated weather display"
+            log "Refreshed display (batt=$(gasgauge-info -c 2>/dev/null || echo ?))"
         else
             log "Download failed"
             rm -f "$IMG_TMP"
         fi
     else
-        log "Wi-Fi not connected; skipping refresh"
+        log "Wi-Fi not ready after 35s; skipping refresh"
     fi
 
-    # Turn off Wi-Fi before deep sleep to maximize battery life
+    # Turn Wi-Fi off before deep sleep to save battery
     lipc-set-prop com.lab126.cmd wirelessEnable 0 2>/dev/null || true
     sleep 2
 
-    # Deep sleep for REFRESH_SECS using hardware RTC wake (no screensaver!)
+    SLEEP_SECS="$(calc_sleep_secs)"
+    log "Sleeping ${SLEEP_SECS}s"
+
+    # Deep sleep via hardware RTC wake (no screensaver!)
     if command -v rtcwake >/dev/null 2>&1; then
-        rtcwake -m mem -s "$REFRESH_SECS" 2>>"$LOG_FILE" || sleep "$REFRESH_SECS"
+        rtcwake -m mem -s "$SLEEP_SECS" 2>>"$LOG_FILE" || sleep "$SLEEP_SECS"
     else
-        sleep "$REFRESH_SECS"
+        sleep "$SLEEP_SECS"
     fi
 done

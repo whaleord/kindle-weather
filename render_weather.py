@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import sys
 import urllib.request
 from datetime import datetime
@@ -170,6 +171,39 @@ def fetch_nws_alerts() -> list[dict]:
         return alerts
     except Exception:
         return []
+
+
+def fetch_spare_the_air() -> bool | None:
+    """Return True if a Bay Area Spare the Air Alert is in effect today, False if not, None on error."""
+    url = "https://www.sparetheair.org/"
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; kindle-weather/1.0)"},
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            html = resp.read().decode("utf-8", errors="ignore")
+
+        # 1. Check first panel__7 status box (today's Bay Area status)
+        m = re.search(r'class="panel panel__7[^"]*">\s*([^<]+?)\s*</div>', html, re.IGNORECASE)
+        if m:
+            status = m.group(1).strip().lower()
+            if "no alert" in status:
+                return False
+            if "alert" in status:
+                return True
+
+        # 2. Fallback to og:description meta tag
+        og = re.search(r'property="og:description"\s+content="([^"]+)"', html, re.IGNORECASE)
+        if og:
+            desc = og.group(1).lower()
+            if "no spare the air alert" in desc:
+                return False
+            if "spare the air alert" in desc:
+                return True
+        return None
+    except Exception:
+        return None
 
 
 def moon_phase_fraction(dt: datetime) -> float:
@@ -353,6 +387,7 @@ def render(
     out_path: Path,
     aqi_data: dict | None = None,
     alerts: list[dict] | None = None,
+    spare_the_air: bool | None = None,
 ) -> None:
     img = Image.new("L", (WIDTH, HEIGHT), 255)
     draw = ImageDraw.Draw(img)
@@ -405,7 +440,7 @@ def render(
     draw.line((margin, 112, right_x, 112), fill=0, width=3)
 
     # -----------------------------------------------------------------------
-    # 1B. OPTIONAL ALERT / SMOKE BANNER (0px when quiet, inverted black when active)
+    # 1B. OPTIONAL ALERT / SMOKE / SPARE THE AIR BANNER (0px when quiet, up to 2 lines when active)
     # -----------------------------------------------------------------------
     us_aqi = None
     if aqi_data and isinstance(aqi_data.get("current"), dict):
@@ -416,35 +451,52 @@ def render(
     alerts = alerts or []
     smoke_alert = us_aqi is not None and us_aqi > 100
 
-    banner_text = ""
-    if smoke_alert and alerts:
-        top = alerts[0]
-        extra = f" (+{len(alerts) - 1})" if len(alerts) > 1 else ""
-        banner_text = f"US AQI {us_aqi} ({aqi_category(us_aqi)})  ·  {top['event'].upper()}{extra}"
-    elif smoke_alert:
-        banner_text = f"AIR QUALITY ALERT  ·  US AQI {us_aqi} ({aqi_category(us_aqi)})"
-    elif alerts:
-        top = alerts[0]
-        end_str = fmt_alert_end(top.get("ends", ""), tz)
-        extra = f"  (+{len(alerts) - 1} more)" if len(alerts) > 1 else ""
+    banner_lines: list[str] = []
+    if spare_the_air is True:
+        banner_lines.append("SPARE THE AIR ALERT  ·  NO WOOD BURNING TODAY")
+    if smoke_alert:
+        banner_lines.append(f"AIR QUALITY ALERT  ·  US AQI {us_aqi} ({aqi_category(us_aqi)})")
+    for a in alerts:
+        end_str = fmt_alert_end(a.get("ends", ""), tz)
         until_part = f"  ·  {end_str}" if end_str else ""
-        banner_text = f"{top['event'].upper()}{until_part}{extra}"
+        banner_lines.append(f"{a['event'].upper()}{until_part}")
 
-    has_banner = bool(banner_text)
-    if has_banner:
+    # Show up to 2 full lines; only add (+N more) if 3+ items exist
+    if len(banner_lines) > 2:
+        extra = len(banner_lines) - 2
+        banner_lines = [banner_lines[0], f"{banner_lines[1]}  (+{extra} more)"]
+
+    n_banner = len(banner_lines)
+    if n_banner == 1:
         b_top, b_bot = 124, 174
         draw.rounded_rectangle((margin, b_top, right_x, b_bot), radius=10, fill=0)
-        # Fit text cleanly inside banner
         b_size = 24
-        while b_size > 17 and draw.textlength(banner_text, font=font(b_size, bold=True)) > (right_x - margin - 40):
+        while b_size > 17 and draw.textlength(banner_lines[0], font=font(b_size, bold=True)) > (right_x - margin - 40):
             b_size -= 1
-        draw.text((WIDTH // 2, (b_top + b_bot) // 2), banner_text, font=font(b_size, bold=True), fill=255, anchor="mm")
+        draw.text((WIDTH // 2, (b_top + b_bot) // 2), banner_lines[0], font=font(b_size, bold=True), fill=255, anchor="mm")
+    elif n_banner >= 2:
+        b_top, b_bot = 122, 198
+        draw.rounded_rectangle((margin, b_top, right_x, b_bot), radius=10, fill=0)
+        for li, line in enumerate(banner_lines[:2]):
+            b_size = 22
+            while b_size > 16 and draw.textlength(line, font=font(b_size, bold=True)) > (right_x - margin - 40):
+                b_size -= 1
+            ly = b_top + (22 if li == 0 else 54)
+            draw.text((WIDTH // 2, ly), line, font=font(b_size, bold=True), fill=(255 if li == 0 else 225), anchor="mm")
 
     # -----------------------------------------------------------------------
     # 2. RIGHT NOW HERO
     # -----------------------------------------------------------------------
     temp_str = f"{cur_temp}°"
-    if has_banner:
+    if n_banner >= 2:
+        draw.text((margin - 8, 198), temp_str, font=font(190, bold=True), fill=0)
+        sub_str = f"Feels like {feels_like}°   ·   H {today_hi}°   L {today_lo}°"
+        draw.text((margin, 412), sub_str, font=font(32), fill=55)
+        icon_cx = WIDTH - 250
+        icon_cy = 294
+        draw_weather_icon(draw, icon_kind, is_day, icon_cx, icon_cy)
+        draw.text((icon_cx, 410), cond_label, font=font(35, bold=True), fill=0, anchor="ma")
+    elif n_banner == 1:
         draw.text((margin - 8, 176), temp_str, font=font(206, bold=True), fill=0)
         sub_str = f"Feels like {feels_like}°   ·   H {today_hi}°   L {today_lo}°"
         draw.text((margin, 410), sub_str, font=font(33), fill=55)
@@ -461,20 +513,22 @@ def render(
         draw_weather_icon(draw, icon_kind, is_day, icon_cx, icon_cy)
         draw.text((icon_cx, 396), cond_label, font=font(38, bold=True), fill=0, anchor="ma")
 
-    # 4-column right-now metrics bar
+    # 5-column right-now metrics bar
     bar_top = 474
     bar_bot = 602
     draw.line((margin, bar_top, right_x, bar_top), fill=170, width=2)
     draw.line((margin, bar_bot, right_x, bar_bot), fill=170, width=2)
 
     rain_now_str = f'{cur_precip:.2f}"/hr' if cur_precip >= 0.01 else "Dry"
+    sta_val = "YES" if spare_the_air is True else ("No" if spare_the_air is False else "—")
     metrics = [
         ("WIND", f"{wind_speed} mph {wind_dir}"),
         ("HUMIDITY", f"{humidity}%"),
         ("RAIN NOW", rain_now_str),
         (sun_label, sun_val),
+        ("SPARE THE AIR", sta_val),
     ]
-    col_w = (right_x - margin) / 4
+    col_w = (right_x - margin) / len(metrics)
     moon_phase = moon_phase_fraction(now)
     for idx, (lbl, val) in enumerate(metrics):
         cx = int(margin + col_w * idx + col_w / 2)
@@ -482,16 +536,21 @@ def render(
             vx = int(margin + col_w * idx)
             draw.line((vx, bar_top + 18, vx, bar_bot - 18), fill=200, width=2)
         if idx == 3:
-            # Tuck a crisp live moon-phase icon right next to SUNSET / SUNRISE label
-            lbl_f = font(21, bold=True)
+            lbl_f = font(19, bold=True)
             lbl_w = draw.textlength(lbl, font=lbl_f)
-            total_w = lbl_w + 10 + 22
+            total_w = lbl_w + 8 + 22
             start_x = cx - total_w / 2
-            draw.text((start_x, bar_top + 22), lbl, font=lbl_f, fill=100, anchor="la")
-            draw_moon_phase(draw, int(start_x + lbl_w + 21), bar_top + 33, 11, moon_phase)
+            draw.text((start_x, bar_top + 23), lbl, font=lbl_f, fill=100, anchor="la")
+            draw_moon_phase(draw, int(start_x + lbl_w + 19), bar_top + 33, 10, moon_phase)
         else:
-            draw.text((cx, bar_top + 22), lbl, font=font(21, bold=True), fill=100, anchor="ma")
-        draw.text((cx, bar_top + 60), val, font=font(34, bold=True), fill=0, anchor="ma")
+            draw.text((cx, bar_top + 23), lbl, font=font(19, bold=True), fill=100, anchor="ma")
+
+        if idx == 4 and spare_the_air is True:
+            # Inverted black pill when Spare the Air Alert is YES
+            draw.rounded_rectangle((cx - 52, bar_top + 56, cx + 52, bar_top + 102), radius=8, fill=0)
+            draw.text((cx, bar_top + 79), val, font=font(30, bold=True), fill=255, anchor="mm")
+        else:
+            draw.text((cx, bar_top + 62), val, font=font(30, bold=True), fill=0, anchor="ma")
 
     # -----------------------------------------------------------------------
     # 3. NEXT 12 HOURS STRIP (6 steps, every 2 hours)
@@ -749,6 +808,7 @@ def main() -> int:
     data = fetch_weather()
     aqi_data = fetch_aqi()
     alerts = fetch_nws_alerts()
+    sta = fetch_spare_the_air()
     if "--simulate-dry" in flags:
         data["daily"]["precipitation_sum"] = [0.0] * 7
         data["daily"]["precipitation_probability_max"] = [0] * 7
@@ -756,10 +816,11 @@ def main() -> int:
     if "--simulate-smoke" in flags:
         aqi_data = {"current": {"us_aqi": 148, "pm2_5": 54.0}}
         alerts = []
+        sta = True
     if "--no-alerts" in flags:
         alerts = []
-    render(data, out, aqi_data=aqi_data, alerts=alerts)
-    print(f"Rendered {out} ({WIDTH}x{HEIGHT}, alerts={len(alerts)})")
+    render(data, out, aqi_data=aqi_data, alerts=alerts, spare_the_air=sta)
+    print(f"Rendered {out} ({WIDTH}x{HEIGHT}, alerts={len(alerts)}, spare_the_air={sta})")
     return 0
 
 

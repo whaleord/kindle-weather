@@ -139,6 +139,85 @@ def fetch_aqi() -> dict | None:
         return None
 
 
+def fetch_nws_alerts() -> list[dict]:
+    url = f"https://api.weather.gov/alerts/active?point={LATITUDE},{LONGITUDE}"
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "kindle-weather/1.0 (https://github.com/whaleord/kindle-weather)",
+                "Accept": "application/geo+json",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        feats = payload.get("features") or []
+        sev_rank = {"Extreme": 0, "Severe": 1, "Moderate": 2, "Minor": 3, "Unknown": 4}
+        alerts = []
+        for f in feats:
+            p = f.get("properties") or {}
+            event = (p.get("event") or "").strip()
+            if not event:
+                continue
+            alerts.append(
+                {
+                    "event": event,
+                    "severity": p.get("severity") or "Unknown",
+                    "ends": p.get("ends") or p.get("expires") or "",
+                }
+            )
+        alerts.sort(key=lambda a: sev_rank.get(a["severity"], 4))
+        return alerts
+    except Exception:
+        return []
+
+
+def moon_phase_fraction(dt: datetime) -> float:
+    """Return lunar phase fraction in [0, 1): 0=new, 0.25=first quarter, 0.5=full, 0.75=last quarter."""
+    ref = datetime(2000, 1, 6, 18, 14, tzinfo=ZoneInfo("UTC"))
+    utc_dt = dt.astimezone(ZoneInfo("UTC"))
+    days = (utc_dt - ref).total_seconds() / 86400.0
+    return (days % 29.53058867) / 29.53058867
+
+
+def draw_moon_phase(draw: ImageDraw.ImageDraw, cx: int, cy: int, r: int, phase: float) -> None:
+    """Draw a crisp 300-DPI e-ink moon phase icon at (cx, cy) with radius r."""
+    # Draw filled dark disc (unlit side) + crisp outline
+    draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=30, outline=0, width=2)
+    # Scanline render the illuminated portion for pixel-perfect crescents & gibbous phases
+    # phase: 0->0.5 waxing (right side lit), 0.5->1.0 waning (left side lit)
+    k = math.cos(2.0 * math.pi * phase)  # +1 at new, 0 at quarter, -1 at full
+    waxing = phase < 0.5
+    for dy in range(-r + 2, r - 1):
+        half_w = math.sqrt(max(0.0, (r - 2) ** 2 - dy * dy))
+        term_x = k * half_w
+        if waxing:
+            # Right limb is +half_w, terminator is at term_x
+            x0 = int(round(cx + term_x))
+            x1 = int(round(cx + half_w))
+        else:
+            # Left limb is -half_w, terminator is at -term_x
+            x0 = int(round(cx - half_w))
+            x1 = int(round(cx - term_x))
+        if x1 > x0:
+            draw.line((x0, cy + dy, x1, cy + dy), fill=255, width=1)
+    # Re-stroke clean outer ring
+    draw.ellipse((cx - r, cy - r, cx + r, cy + r), outline=0, width=2)
+
+
+def fmt_alert_end(iso_str: str, tz: ZoneInfo) -> str:
+    if not iso_str:
+        return ""
+    try:
+        dt = datetime.fromisoformat(iso_str).astimezone(tz)
+        day = dt.strftime("%a")
+        hour = dt.hour % 12 or 12
+        ampm = "AM" if dt.hour < 12 else "PM"
+        return f"Until {day} {hour} {ampm}"
+    except Exception:
+        return ""
+
+
 def aqi_category(aqi: int) -> str:
     if aqi <= 50:
         return "GOOD"
@@ -269,7 +348,12 @@ def draw_weather_icon(draw: ImageDraw.ImageDraw, kind: str, is_day: bool, cx: in
 # ---------------------------------------------------------------------------
 # Main renderer
 # ---------------------------------------------------------------------------
-def render(data: dict, out_path: Path, aqi_data: dict | None = None) -> None:
+def render(
+    data: dict,
+    out_path: Path,
+    aqi_data: dict | None = None,
+    alerts: list[dict] | None = None,
+) -> None:
     img = Image.new("L", (WIDTH, HEIGHT), 255)
     draw = ImageDraw.Draw(img)
 
@@ -321,19 +405,61 @@ def render(data: dict, out_path: Path, aqi_data: dict | None = None) -> None:
     draw.line((margin, 112, right_x, 112), fill=0, width=3)
 
     # -----------------------------------------------------------------------
+    # 1B. OPTIONAL ALERT / SMOKE BANNER (0px when quiet, inverted black when active)
+    # -----------------------------------------------------------------------
+    us_aqi = None
+    if aqi_data and isinstance(aqi_data.get("current"), dict):
+        raw_aqi = aqi_data["current"].get("us_aqi")
+        if raw_aqi is not None:
+            us_aqi = round(float(raw_aqi))
+
+    alerts = alerts or []
+    smoke_alert = us_aqi is not None and us_aqi > 100
+
+    banner_text = ""
+    if smoke_alert and alerts:
+        top = alerts[0]
+        extra = f" (+{len(alerts) - 1})" if len(alerts) > 1 else ""
+        banner_text = f"US AQI {us_aqi} ({aqi_category(us_aqi)})  ·  {top['event'].upper()}{extra}"
+    elif smoke_alert:
+        banner_text = f"AIR QUALITY ALERT  ·  US AQI {us_aqi} ({aqi_category(us_aqi)})"
+    elif alerts:
+        top = alerts[0]
+        end_str = fmt_alert_end(top.get("ends", ""), tz)
+        extra = f"  (+{len(alerts) - 1} more)" if len(alerts) > 1 else ""
+        until_part = f"  ·  {end_str}" if end_str else ""
+        banner_text = f"{top['event'].upper()}{until_part}{extra}"
+
+    has_banner = bool(banner_text)
+    if has_banner:
+        b_top, b_bot = 124, 174
+        draw.rounded_rectangle((margin, b_top, right_x, b_bot), radius=10, fill=0)
+        # Fit text cleanly inside banner
+        b_size = 24
+        while b_size > 17 and draw.textlength(banner_text, font=font(b_size, bold=True)) > (right_x - margin - 40):
+            b_size -= 1
+        draw.text((WIDTH // 2, (b_top + b_bot) // 2), banner_text, font=font(b_size, bold=True), fill=255, anchor="mm")
+
+    # -----------------------------------------------------------------------
     # 2. RIGHT NOW HERO
     # -----------------------------------------------------------------------
     temp_str = f"{cur_temp}°"
-    draw.text((margin - 8, 128), temp_str, font=font(235, bold=True), fill=0)
-
-    sub_str = f"Feels like {feels_like}°   ·   H {today_hi}°   L {today_lo}°"
-    draw.text((margin, 398), sub_str, font=font(34), fill=55)
-
-    # Right side: Vector weather icon + condition text
-    icon_cx = WIDTH - 250
-    icon_cy = 258
-    draw_weather_icon(draw, icon_kind, is_day, icon_cx, icon_cy)
-    draw.text((icon_cx, 396), cond_label, font=font(38, bold=True), fill=0, anchor="ma")
+    if has_banner:
+        draw.text((margin - 8, 176), temp_str, font=font(206, bold=True), fill=0)
+        sub_str = f"Feels like {feels_like}°   ·   H {today_hi}°   L {today_lo}°"
+        draw.text((margin, 410), sub_str, font=font(33), fill=55)
+        icon_cx = WIDTH - 250
+        icon_cy = 282
+        draw_weather_icon(draw, icon_kind, is_day, icon_cx, icon_cy)
+        draw.text((icon_cx, 408), cond_label, font=font(36, bold=True), fill=0, anchor="ma")
+    else:
+        draw.text((margin - 8, 128), temp_str, font=font(235, bold=True), fill=0)
+        sub_str = f"Feels like {feels_like}°   ·   H {today_hi}°   L {today_lo}°"
+        draw.text((margin, 398), sub_str, font=font(34), fill=55)
+        icon_cx = WIDTH - 250
+        icon_cy = 258
+        draw_weather_icon(draw, icon_kind, is_day, icon_cx, icon_cy)
+        draw.text((icon_cx, 396), cond_label, font=font(38, bold=True), fill=0, anchor="ma")
 
     # 4-column right-now metrics bar
     bar_top = 474
@@ -349,12 +475,22 @@ def render(data: dict, out_path: Path, aqi_data: dict | None = None) -> None:
         (sun_label, sun_val),
     ]
     col_w = (right_x - margin) / 4
+    moon_phase = moon_phase_fraction(now)
     for idx, (lbl, val) in enumerate(metrics):
         cx = int(margin + col_w * idx + col_w / 2)
         if idx > 0:
             vx = int(margin + col_w * idx)
             draw.line((vx, bar_top + 18, vx, bar_bot - 18), fill=200, width=2)
-        draw.text((cx, bar_top + 22), lbl, font=font(21, bold=True), fill=100, anchor="ma")
+        if idx == 3:
+            # Tuck a crisp live moon-phase icon right next to SUNSET / SUNRISE label
+            lbl_f = font(21, bold=True)
+            lbl_w = draw.textlength(lbl, font=lbl_f)
+            total_w = lbl_w + 10 + 22
+            start_x = cx - total_w / 2
+            draw.text((start_x, bar_top + 22), lbl, font=lbl_f, fill=100, anchor="la")
+            draw_moon_phase(draw, int(start_x + lbl_w + 21), bar_top + 33, 11, moon_phase)
+        else:
+            draw.text((cx, bar_top + 22), lbl, font=font(21, bold=True), fill=100, anchor="ma")
         draw.text((cx, bar_top + 60), val, font=font(34, bold=True), fill=0, anchor="ma")
 
     # -----------------------------------------------------------------------
@@ -499,13 +635,7 @@ def render(data: dict, out_path: Path, aqi_data: dict | None = None) -> None:
         draw.text((margin, 874), "7-DAY OUTLOOK", font=font(46, bold=True), fill=0)
         draw.text((margin, 934), f'Dry week (0.00" rain){uv_note}', font=font(26), fill=90)
 
-        # Top-right AQI badge
-        us_aqi = None
-        if aqi_data and isinstance(aqi_data.get("current"), dict):
-            raw_aqi = aqi_data["current"].get("us_aqi")
-            if raw_aqi is not None:
-                us_aqi = round(float(raw_aqi))
-
+        # Top-right AQI badge (reuses us_aqi parsed above)
         draw.rounded_rectangle(
             (badge_x0, badge_y0, right_x, badge_y0 + badge_h),
             radius=16,
@@ -618,12 +748,18 @@ def main() -> int:
     out = Path(args[0]) if args else Path("output/weather.png")
     data = fetch_weather()
     aqi_data = fetch_aqi()
+    alerts = fetch_nws_alerts()
     if "--simulate-dry" in flags:
         data["daily"]["precipitation_sum"] = [0.0] * 7
         data["daily"]["precipitation_probability_max"] = [0] * 7
         data["daily"]["weather_code"] = [0, 1, 2, 0, 0, 45, 1]
-    render(data, out, aqi_data=aqi_data)
-    print(f"Rendered {out} ({WIDTH}x{HEIGHT})")
+    if "--simulate-smoke" in flags:
+        aqi_data = {"current": {"us_aqi": 148, "pm2_5": 54.0}}
+        alerts = []
+    if "--no-alerts" in flags:
+        alerts = []
+    render(data, out, aqi_data=aqi_data, alerts=alerts)
+    print(f"Rendered {out} ({WIDTH}x{HEIGHT}, alerts={len(alerts)})")
     return 0
 
 

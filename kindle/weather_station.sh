@@ -31,7 +31,10 @@ draw_image() {
     eips -f -g "$1"
     if [ -x "$FBINK" ]; then
         BATT="$(gasgauge-info -c 2>/dev/null || true)"
-        if [ -n "$BATT" ]; then
+        BATT_NUM="$(echo "$BATT" | tr -dc '0-9')"
+        if [ -n "$BATT_NUM" ] && [ "$BATT_NUM" -lt 15 ]; then
+            "$FBINK" -q -m -y -1 -S 2 -i " CHARGE SOON (${BATT}) " 2>/dev/null || true
+        elif [ -n "$BATT" ]; then
             "$FBINK" -q -m -y -1 -S 2 "Batt ${BATT}" 2>/dev/null || true
         fi
     fi
@@ -101,9 +104,16 @@ while true; do
 
     if [ "$CONNECTED" -eq 1 ]; then
         if curl -fsSL --max-time 25 "${WEATHER_URL}?t=$(date +%s)" -o "$IMG_TMP" 2>>"$LOG_FILE"; then
-            mv -f "$IMG_TMP" "$IMG_CUR"
-            draw_image "$IMG_CUR"
-            log "Refreshed display (batt=$(gasgauge-info -c 2>/dev/null || echo ?))"
+            NEW_MD5="$(md5sum "$IMG_TMP" 2>/dev/null | awk '{print $1}')"
+            OLD_MD5="$(md5sum "$IMG_CUR" 2>/dev/null | awk '{print $1}')"
+            if [ -n "$NEW_MD5" ] && [ "$NEW_MD5" = "$OLD_MD5" ]; then
+                rm -f "$IMG_TMP"
+                log "Image unchanged; skipped flash"
+            else
+                mv -f "$IMG_TMP" "$IMG_CUR"
+                draw_image "$IMG_CUR"
+                log "Refreshed display (batt=$(gasgauge-info -c 2>/dev/null || echo ?))"
+            fi
         else
             log "Download failed"
             rm -f "$IMG_TMP"

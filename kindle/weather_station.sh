@@ -27,15 +27,13 @@ log() {
 }
 
 draw_image() {
+    eips -c
+    eips -f -g "$1"
     if [ -x "$FBINK" ]; then
-        "$FBINK" -q -c -f -g "file=$1,w=1236,h=1648"
         BATT="$(gasgauge-info -c 2>/dev/null || true)"
         if [ -n "$BATT" ]; then
             "$FBINK" -q -m -y -1 -S 2 "Batt ${BATT}" 2>/dev/null || true
         fi
-    else
-        eips -c
-        eips -g "$1"
     fi
 }
 

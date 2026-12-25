@@ -14,6 +14,8 @@ import math
 import os
 import re
 import sys
+import time
+import urllib.error
 import urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -107,7 +109,7 @@ def font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.Im
 # ---------------------------------------------------------------------------
 # Data fetching
 # ---------------------------------------------------------------------------
-def fetch_weather() -> dict:
+def fetch_weather(retries: int = 4) -> dict:
     url = (
         "https://api.open-meteo.com/v1/forecast"
         f"?latitude={LATITUDE}&longitude={LONGITUDE}"
@@ -120,9 +122,21 @@ def fetch_weather() -> dict:
         f"&timezone={TIMEZONE.replace('/', '%2F')}"
         "&forecast_days=7"
     )
-    req = urllib.request.Request(url, headers={"User-Agent": "kindle-weather/1.0"})
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    delays = [3, 8, 15, 25]
+    last_err: Exception | None = None
+    for attempt in range(retries):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "kindle-weather/1.0"})
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as err:
+            last_err = err
+            if attempt < retries - 1:
+                wait = delays[min(attempt, len(delays) - 1)]
+                print(f"Open-Meteo fetch attempt {attempt + 1} failed ({err}); retrying in {wait}s...", file=sys.stderr)
+                time.sleep(wait)
+    assert last_err is not None
+    raise last_err
 
 
 def fetch_aqi() -> dict | None:
@@ -519,7 +533,14 @@ def render(
     draw.line((margin, bar_top, right_x, bar_top), fill=170, width=2)
     draw.line((margin, bar_bot, right_x, bar_bot), fill=170, width=2)
 
-    rain_now_str = f'{cur_precip:.2f}"/hr' if cur_precip >= 0.01 else "Dry"
+    if cur_precip >= 0.01:
+        rain_now_str = f'{cur_precip:.2f}"/hr'
+    elif cur_precip > 0.0 or icon_kind in ("drizzle", "rain", "heavy_rain", "storm"):
+        rain_now_str = "Trace"
+    elif icon_kind == "snow":
+        rain_now_str = "Snow"
+    else:
+        rain_now_str = "Dry"
     sta_val = "YES" if spare_the_air is True else ("No" if spare_the_air is False else "—")
     metrics = [
         ("WIND", f"{wind_speed} mph {wind_dir}"),
@@ -805,7 +826,13 @@ def main() -> int:
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     flags = {a for a in sys.argv[1:] if a.startswith("--")}
     out = Path(args[0]) if args else Path("output/weather.png")
-    data = fetch_weather()
+    try:
+        data = fetch_weather()
+    except Exception as err:
+        if "--soft-fail" in flags:
+            print(f"Skipping render due to transient upstream error: {err}", file=sys.stderr)
+            return 0
+        raise
     aqi_data = fetch_aqi()
     alerts = fetch_nws_alerts()
     sta = fetch_spare_the_air()

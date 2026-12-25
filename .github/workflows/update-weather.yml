@@ -18,11 +18,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-and-deploy:
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+  build:
     runs-on: ubuntu-latest
+    outputs:
+      rendered: ${{ steps.render.outputs.rendered }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -38,35 +37,51 @@ jobs:
           pip install pillow tzdata
 
       - name: Render weather dashboard PNG
+        id: render
         run: |
           mkdir -p _site
-          python render_weather.py _site/weather.png
-          cat <<'EOF' > _site/index.html
-          <!doctype html>
-          <html lang="en">
-          <head>
-            <meta charset="utf-8">
-            <meta name="viewport" content="width=device-width, initial-scale=1">
-            <title>Kindle Weather — Rohnert Park 94928</title>
-            <style>
-              body { margin: 0; background: #111; display: grid; place-items: center; min-height: 100vh; }
-              img { max-height: 96vh; max-width: 96vw; box-shadow: 0 12px 40px rgba(0,0,0,0.6); border-radius: 10px; }
-            </style>
-          </head>
-          <body>
-            <img src="weather.png" alt="Kindle Weather Dashboard">
-          </body>
-          </html>
-          EOF
+          python render_weather.py _site/weather.png --soft-fail
+          if [ -f _site/weather.png ]; then
+            echo "rendered=true" >> "$GITHUB_OUTPUT"
+            cat <<'EOF' > _site/index.html
+            <!doctype html>
+            <html lang="en">
+            <head>
+              <meta charset="utf-8">
+              <meta name="viewport" content="width=device-width, initial-scale=1">
+              <title>Kindle Weather — Rohnert Park 94928</title>
+              <style>
+                body { margin: 0; background: #111; display: grid; place-items: center; min-height: 100vh; }
+                img { max-height: 96vh; max-width: 96vw; box-shadow: 0 12px 40px rgba(0,0,0,0.6); border-radius: 10px; }
+              </style>
+            </head>
+            <body>
+              <img src="weather.png" alt="Kindle Weather Dashboard">
+            </body>
+            </html>
+            EOF
+          else
+            echo "rendered=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Configure Pages
+        if: steps.render.outputs.rendered == 'true'
         uses: actions/configure-pages@v5
 
       - name: Upload Pages artifact
+        if: steps.render.outputs.rendered == 'true'
         uses: actions/upload-pages-artifact@v3
         with:
           path: "_site"
 
+  deploy:
+    needs: build
+    if: needs.build.outputs.rendered == 'true'
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4

@@ -3,4 +3,5 @@ main = "src/index.js"
 compatibility_date = "2025-12-01"
 
 [triggers]
-crons = ["*/15 * * * *"]
+# Off-peak minutes avoid :00/:15/:30/:45 Open-Meteo 429 rate-limit spikes on shared GitHub runners
+crons = ["4,19,34,49 * * * *"]

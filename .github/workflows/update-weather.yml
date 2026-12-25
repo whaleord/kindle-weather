@@ -43,23 +43,23 @@ jobs:
           python render_weather.py _site/weather.png --soft-fail
           if [ -f _site/weather.png ]; then
             echo "rendered=true" >> "$GITHUB_OUTPUT"
-            cat <<'EOF' > _site/index.html
-            <!doctype html>
-            <html lang="en">
-            <head>
-              <meta charset="utf-8">
-              <meta name="viewport" content="width=device-width, initial-scale=1">
-              <title>Kindle Weather — Rohnert Park 94928</title>
-              <style>
-                body { margin: 0; background: #111; display: grid; place-items: center; min-height: 100vh; }
-                img { max-height: 96vh; max-width: 96vw; box-shadow: 0 12px 40px rgba(0,0,0,0.6); border-radius: 10px; }
-              </style>
-            </head>
-            <body>
-              <img src="weather.png" alt="Kindle Weather Dashboard">
-            </body>
-            </html>
-            EOF
+          cat <<'EOF' > _site/index.html
+          <!doctype html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>Kindle Weather — Rohnert Park 94928</title>
+            <style>
+              body { margin: 0; background: #111; display: grid; place-items: center; min-height: 100vh; }
+              img { max-height: 96vh; max-width: 96vw; box-shadow: 0 12px 40px rgba(0,0,0,0.6); border-radius: 10px; }
+            </style>
+          </head>
+          <body>
+            <img src="weather.png" alt="Kindle Weather Dashboard">
+          </body>
+          </html>
+          EOF
           else
             echo "rendered=false" >> "$GITHUB_OUTPUT"
           fi
